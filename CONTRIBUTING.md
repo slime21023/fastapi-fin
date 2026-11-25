@@ -7,7 +7,7 @@ uv sync --locked
 uv run ruff format --check .
 uv run ruff check .
 uv run ty check
-uv run pytest --cov=fastapi_fin --cov-fail-under=85
+uv run pytest --cov=fastapi_fin --cov-fail-under=95
 uv run bandit -q -r fastapi_fin
 uv run zensical build --strict
 uv build

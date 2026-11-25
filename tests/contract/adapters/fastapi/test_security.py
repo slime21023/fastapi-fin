@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Any, cast
 
 from dishka import Provider, Scope, provide
 from fastapi import FastAPI
@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from fastapi_fin.adapters import FastAPIIntegration, FastAPISecurity
-from fastapi_fin.errors import AssemblyError
+from fastapi_fin.errors import AdapterError, AssemblyError
 from fastapi_fin.modules import FinComposition, Module
 from fastapi_fin.security import (
     AuthenticatedPrincipal,
@@ -144,3 +144,104 @@ async def test_fastapi_security_requires_exported_token_authenticator_at_startup
     with pytest.raises(AssemblyError, match=r"/me.*TokenAuthenticator.*not an exported contract"):
         async with integration.lifespan(app):
             pass
+
+
+class AsyncAuthenticator:
+    async def authenticate(self, _token: str) -> AuthenticatedPrincipal:
+        return AuthenticatedPrincipal(subject="s", issuer="i", audience="api")
+
+
+class NonPrincipalAuthenticator:
+    def authenticate(self, _token: str) -> dict[str, str]:
+        return {"sub": "x"}
+
+
+class FailingAuthenticator:
+    def authenticate(self, _token: str) -> AuthenticatedPrincipal:
+        raise RuntimeError("store down")
+
+
+def app_with_authenticator(authenticator: object) -> FastAPI:
+    class StubProvider(Provider):
+        @provide(scope=Scope.APP)
+        def authenticator_contract(self) -> TokenAuthenticator:
+            return cast("TokenAuthenticator", authenticator)
+
+    composition = FinComposition(
+        (Module("auth", providers=(StubProvider(),), exports=(TokenAuthenticator,)),)
+    )
+    app = FastAPI(lifespan=FastAPIIntegration(composition).lifespan)
+    security = FastAPISecurity()
+
+    @app.get("/me")
+    def read_me(
+        principal: Annotated[AuthenticatedPrincipal, security.principal_marker()],
+    ) -> dict[str, str]:
+        return {"subject": principal.subject}
+
+    return app
+
+
+def test_async_authenticators_are_awaited() -> None:
+    with TestClient(app_with_authenticator(AsyncAuthenticator())) as client:
+        response = client.get("/me", headers=bearer("t"))
+
+    assert response.status_code == 200
+    assert response.json() == {"subject": "s"}
+
+
+def test_authenticator_result_that_is_not_a_principal_is_unauthenticated() -> None:
+    with TestClient(app_with_authenticator(NonPrincipalAuthenticator())) as client:
+        response = client.get("/me", headers=bearer("t"))
+
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{"Authorization": "Basic abc"}, {"Authorization": "Bearer "}, {}],
+    ids=["basic-scheme", "empty-bearer", "no-header"],
+)
+def test_non_bearer_or_empty_credentials_are_unauthenticated(headers: dict[str, str]) -> None:
+    with TestClient(app_with_authenticator(AsyncAuthenticator())) as client:
+        response = client.get("/me", headers=headers)
+
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+
+
+def test_authenticator_service_failures_are_not_turned_into_unauthenticated() -> None:
+    def request_with_failing_authenticator() -> None:
+        with TestClient(app_with_authenticator(FailingAuthenticator())) as client:
+            client.get("/me", headers=bearer("t"))
+
+    with pytest.raises(RuntimeError, match="store down"):
+        request_with_failing_authenticator()
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"token_url": " "}, "token_url must be non-empty text"),
+        ({"scopes": ["a"]}, "scopes must be a mapping"),
+        ({"scopes": {"a": " "}}, "non-empty names to descriptions"),
+        ({"scopes": {" ": "x"}}, "non-empty names to descriptions"),
+    ],
+)
+def test_security_rejects_invalid_configuration(options: dict[str, Any], message: str) -> None:
+    with pytest.raises(AdapterError, match=message):
+        FastAPISecurity(**options)
+
+
+def test_security_validates_requested_scopes_and_policies() -> None:
+    security = FastAPISecurity(scopes={"a": "A"})
+    not_a_policy: Any = "x"
+
+    with pytest.raises(AdapterError, match="must contain non-empty strings"):
+        security.principal_marker(scopes=("",))
+    with pytest.raises(AdapterError, match=r"not declared: \['b'\]"):
+        security.principal_marker(scopes=("b",))
+    with pytest.raises(AdapterError, match="must be a PrincipalPolicy"):
+        security.require(not_a_policy)
+    FastAPISecurity().principal_marker(scopes=("anything",))

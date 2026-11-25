@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+import sys
 from typing import Any
 
 import jwt
@@ -13,6 +14,7 @@ from fastapi_fin.security import (
     JwtIssuer,
     JwtKeySet,
     JwtVerifier,
+    SecurityDependencyError,
     require_roles,
     require_scopes,
 )
@@ -186,3 +188,155 @@ def test_issuer_rejects_a_non_datetime_now_with_a_definition_error() -> None:
 def test_reserved_claim_error_names_the_offending_option() -> None:
     with pytest.raises(DefinitionError, match="scope_claim cannot override a registered"):
         issuer(scope_claim="sub")
+
+
+def test_jwt_operations_report_a_missing_pyjwt_extra(monkeypatch: pytest.MonkeyPatch) -> None:
+    token = issuer().issue("u")
+    monkeypatch.setitem(sys.modules, "jwt", None)
+
+    with pytest.raises(SecurityDependencyError, match=r"fastapi-fin\[security\]"):
+        issuer().issue("u")
+    with pytest.raises(SecurityDependencyError, match=r"fastapi-fin\[security\]"):
+        verifier().authenticate(token)
+
+
+@pytest.mark.parametrize(
+    ("build", "options"),
+    [
+        (verifier, {"algorithms": ("none",)}),
+        (verifier, {"algorithms": ("HS256", "NoNe")}),
+        (issuer, {"algorithm": "None"}),
+    ],
+    ids=["verifier-none", "verifier-mixed-case", "issuer-none"],
+)
+def test_unsecured_algorithm_is_rejected(build: Any, options: dict[str, Any]) -> None:
+    with pytest.raises(DefinitionError, match="unsecured algorithm"):
+        build(**options)
+
+
+@pytest.mark.parametrize(
+    ("keys", "message"),
+    [
+        ({}, "non-empty key IDs"),
+        ({" ": "k"}, "non-empty key IDs"),
+        ({1: "k"}, "non-empty key IDs"),
+        ({"a": "k", " a ": "k2"}, "duplicate normalized key IDs"),
+    ],
+)
+def test_key_set_rejects_invalid_definitions(keys: dict[Any, Any], message: str) -> None:
+    options: dict[str, Any] = {"keys": keys}
+
+    with pytest.raises(DefinitionError, match=message):
+        JwtKeySet(**options)
+
+
+@pytest.mark.parametrize(
+    ("header", "message"),
+    [
+        ({}, "JWT key ID is required"),
+        ({"kid": " "}, "JWT key ID is required"),
+        ({"kid": 1}, "JWT key ID is required"),
+        ({"kid": "zz"}, "JWT key is not trusted"),
+    ],
+)
+def test_key_set_requires_a_usable_key_id(header: dict[str, object], message: str) -> None:
+    with pytest.raises(InvalidTokenError, match=message):
+        JwtKeySet(keys={"a": "k"})(header)
+
+
+@pytest.mark.parametrize("value", [timedelta(0), timedelta(seconds=-1), 60])
+def test_issuer_rejects_non_positive_lifetime(value: object) -> None:
+    lifetime: Any = value
+
+    with pytest.raises(DefinitionError, match="JWT lifetime must be positive"):
+        issuer(lifetime=lifetime)
+
+
+@pytest.mark.parametrize("value", [-1, True, "5"])
+def test_verifier_rejects_invalid_leeway(value: object) -> None:
+    with pytest.raises(DefinitionError, match="non-negative number"):
+        verifier(leeway=value)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"key_resolver": lambda _header: KEY}, {"key": None}],
+    ids=["both", "neither"],
+)
+def test_verifier_requires_exactly_one_key_source(options: dict[str, Any]) -> None:
+    with pytest.raises(DefinitionError, match="exactly one key or key_resolver"):
+        verifier(**options)
+
+
+@pytest.mark.parametrize("value", ["", "   ", None, 5])
+def test_verifier_rejects_a_blank_or_non_text_token(value: object) -> None:
+    token: Any = value
+
+    with pytest.raises(InvalidTokenError, match="JWT token is required"):
+        verifier().authenticate(token)
+
+
+def test_verifier_rejects_a_token_signed_with_another_key() -> None:
+    token = issuer(key="z" * 32).issue("u")
+
+    with pytest.raises(InvalidTokenError, match="JWT validation failed"):
+        verifier().authenticate(token)
+
+
+def test_leeway_accepts_a_recently_expired_token() -> None:
+    expired_ten_seconds_ago = datetime.now(UTC) - timedelta(minutes=15, seconds=10)
+    token = issuer().issue("u", now=expired_ten_seconds_ago)
+
+    with pytest.raises(InvalidTokenError, match="JWT validation failed"):
+        verifier().authenticate(token)
+    assert verifier(leeway=30).authenticate(token).subject == "u"
+
+
+def test_naive_issue_time_is_treated_as_utc() -> None:
+    naive = issuer().issue("u", now=datetime(2020, 1, 1))
+    aware = issuer().issue("u", now=datetime(2020, 1, 1, tzinfo=UTC))
+    expected_iat = int(datetime(2020, 1, 1, tzinfo=UTC).timestamp())
+
+    for token in (naive, aware):
+        claims = jwt.decode(token, options={"verify_signature": False})
+        assert claims["iat"] == expected_iat
+        assert claims["exp"] - claims["iat"] == 900
+    with pytest.raises(InvalidTokenError, match="JWT validation failed"):
+        verifier().authenticate(naive)
+
+
+def test_additional_claims_are_signed_and_exposed() -> None:
+    token = issuer().issue("u", additional_claims={"tenant": "acme", "flags": ["a", "b"]})
+
+    claims: Any = verifier().authenticate(token).claims
+
+    assert claims["tenant"] == "acme"
+    assert claims["flags"] == ("a", "b")
+
+
+@pytest.mark.parametrize(
+    "name", ["iss", "sub", "aud", "iat", "exp", "jti", "scope", "roles", "kid"]
+)
+def test_additional_claims_cannot_override_reserved_names(name: str) -> None:
+    with pytest.raises(DefinitionError, match="cannot override reserved JWT claims"):
+        issuer().issue("u", additional_claims={name: "x"})
+
+
+def test_additional_claims_cannot_override_a_custom_scope_claim() -> None:
+    with pytest.raises(DefinitionError, match="cannot override reserved JWT claims"):
+        issuer(scope_claim="permissions").issue("u", additional_claims={"permissions": "x"})
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        (["a"], "must be a mapping"),
+        ({"": 1}, "keys must be non-empty strings"),
+        ({1: "x"}, "keys must be non-empty strings"),
+    ],
+)
+def test_additional_claims_must_be_a_mapping_with_text_keys(value: object, message: str) -> None:
+    claims: Any = value
+
+    with pytest.raises(DefinitionError, match=message):
+        issuer().issue("u", additional_claims=claims)

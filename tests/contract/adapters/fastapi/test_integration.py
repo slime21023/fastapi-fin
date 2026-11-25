@@ -1,10 +1,10 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Annotated
+from typing import Annotated, Any, Protocol, cast
 from uuid import uuid4
 
-from dishka import Provider, Scope, provide
+from dishka import AsyncContainer, Provider, Scope, provide
 from fastapi import APIRouter, Depends, FastAPI, Request, Security, WebSocket
 from fastapi.responses import JSONResponse
 from fastapi.security import SecurityScopes
@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel
 import pytest
 
-from fastapi_fin.adapters import FastAPIIntegration, Inject
+from fastapi_fin.adapters import CONTAINER_STATE_KEY, FastAPIIntegration, Inject
 from fastapi_fin.errors import AdapterError, AssemblyError
 from fastapi_fin.modules import FinComposition, Module
 
@@ -287,3 +287,153 @@ def test_contract_override_preserves_native_validation_and_dependency_overrides(
         "repo": "replacement",
         "label": "overridden label",
     }
+
+
+class Hidden(Protocol):
+    def value(self) -> int: ...
+
+
+class Visible(Protocol):
+    def value(self) -> int: ...
+
+
+class Impl:
+    def value(self) -> int:
+        return 1
+
+
+class ScanServices(Provider):
+    visible = provide(Impl, provides=Visible, scope=Scope.APP)
+    hidden = provide(Impl, provides=Hidden, scope=Scope.APP)
+
+
+class NeedsHidden:
+    def __init__(self, dep: Inject[Hidden]) -> None:
+        self.dep = dep
+
+
+class NeedsVisible:
+    def __init__(self, dep: Inject[Visible]) -> None:
+        self.dep = dep
+
+
+def scan_app() -> FastAPI:
+    composition = FinComposition((Module("m", providers=(ScanServices(),), exports=(Visible,)),))
+    return FastAPI(lifespan=FastAPIIntegration(composition).lifespan)
+
+
+def start_and_stop(app: FastAPI) -> None:
+    with TestClient(app):
+        pass
+
+
+@pytest.mark.parametrize("contract", ["Service", None, [int]], ids=["string", "none", "list"])
+def test_inject_rejects_contracts_that_cannot_identify_a_service(contract: object) -> None:
+    inject: Any = Inject
+
+    with pytest.raises(AdapterError, match="hashable type hint, not a string"):
+        inject[contract]
+
+
+def test_integration_rejects_a_non_composition() -> None:
+    bad: Any = object()
+
+    with pytest.raises(AdapterError, match="requires a FinComposition"):
+        FastAPIIntegration(bad)
+
+
+@pytest.mark.anyio
+async def test_lifespan_rejects_something_that_is_not_a_fastapi_app() -> None:
+    integration = FastAPIIntegration(FinComposition())
+    bad: Any = object()
+
+    with pytest.raises(AdapterError, match="requires a FastAPI application"):
+        async with integration.lifespan(bad):
+            pass
+
+
+@pytest.mark.anyio
+async def test_each_lifespan_builds_a_fresh_container() -> None:
+    calls: list[int] = []
+
+    class Counter(Provider):
+        @provide(scope=Scope.APP)
+        def counter(self) -> int:
+            calls.append(1)
+            return len(calls)
+
+    integration = FastAPIIntegration(
+        FinComposition((Module("m", providers=(Counter(),), exports=(int,)),))
+    )
+    app = FastAPI()
+    containers: list[AsyncContainer] = []
+    values: list[int] = []
+    for _ in range(2):
+        async with integration.lifespan(app) as state:
+            container = cast("AsyncContainer", state[CONTAINER_STATE_KEY])
+            containers.append(container)
+            values.append(await container.get(int))
+
+    assert containers[0] is not containers[1]
+    assert values == [1, 2]
+
+
+def test_startup_scan_follows_class_dependencies_declared_with_a_default_depends() -> None:
+    app = scan_app()
+
+    @app.get("/")
+    def read(holder: NeedsHidden = Depends()) -> dict[str, int]:  # noqa: B008 - FastAPI idiom under test.
+        return {"value": holder.dep.value()}
+
+    with pytest.raises(AssemblyError, match="not an exported contract"):
+        start_and_stop(app)
+
+
+def test_startup_scan_follows_class_dependencies_declared_with_annotated_depends() -> None:
+    app = scan_app()
+
+    @app.get("/")
+    def read(holder: Annotated[NeedsHidden, Depends()]) -> dict[str, int]:
+        return {"value": holder.dep.value()}
+
+    with pytest.raises(AssemblyError, match="not an exported contract"):
+        start_and_stop(app)
+
+
+def test_startup_scan_accepts_shared_and_class_dependencies_on_exported_contracts() -> None:
+    app = scan_app()
+
+    def shared(dep: Inject[Visible]) -> int:
+        return dep.value()
+
+    @app.get("/")
+    def read(
+        first: Annotated[int, Depends(shared)],
+        second: Annotated[int, Depends(shared)],
+        holder: Annotated[NeedsVisible, Depends()],
+    ) -> dict[str, int]:
+        return {"first": first, "second": second, "holder": holder.dep.value()}
+
+    with TestClient(app) as client:
+        response = client.get("/")
+
+    assert response.status_code == 200
+    assert response.json() == {"first": 1, "second": 1, "holder": 1}
+
+
+def test_startup_scan_reports_an_unexported_dependency_reached_through_a_shared_dependency() -> (
+    None
+):
+    app = scan_app()
+
+    def shared_bad(dep: Inject[Hidden]) -> int:
+        return dep.value()
+
+    @app.get("/", dependencies=[Depends(shared_bad)])
+    def read(again: Annotated[int, Depends(shared_bad)]) -> dict[str, int]:
+        return {"value": again}
+
+    with pytest.raises(AssemblyError, match="not an exported contract") as raised:
+        start_and_stop(app)
+
+    assert str(raised.value).count("not an exported contract") == 1

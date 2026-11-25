@@ -1,12 +1,12 @@
 from collections.abc import Iterator
-from typing import Protocol
+from typing import Any, Protocol
 
 from dishka import Provider, Scope, provide
 from dishka.exceptions import InvalidGraphError, NoFactoryError
 import pytest
 
 from fastapi_fin.container import build_container, open_container
-from fastapi_fin.errors import AssemblyError
+from fastapi_fin.errors import AssemblyError, DefinitionError
 from fastapi_fin.modules import FinComposition, Module
 
 
@@ -132,3 +132,83 @@ async def test_finalizes_each_scope_in_order() -> None:
             assert await request.get(str) == "42"
         assert events == ["request"]
     assert events == ["request", "app"]
+
+
+class CycleA:
+    def __init__(self, other: "CycleB") -> None:
+        self.other = other
+
+
+class CycleB:
+    def __init__(self, other: CycleA) -> None:
+        self.other = other
+
+
+class Cycles(Provider):
+    first = provide(CycleA, scope=Scope.APP)
+    second = provide(CycleB, scope=Scope.APP)
+
+
+def users_composition() -> FinComposition:
+    return FinComposition((Module("users", (Users(),), exports=(UserDirectory,)),))
+
+
+def test_build_container_rejects_something_that_is_not_a_composition() -> None:
+    bad: Any = object()
+
+    with pytest.raises(AssemblyError, match="requires a FinComposition"):
+        build_container(bad)
+
+
+@pytest.mark.parametrize(
+    ("context", "message"),
+    [
+        ([int], "must be a mapping"),
+        ({int: "request"}, "must be dishka scopes"),
+        ({"int": Scope.REQUEST}, "type hints"),
+    ],
+)
+def test_context_declarations_are_validated(context: object, message: str) -> None:
+    declared: Any = context
+
+    with pytest.raises(DefinitionError, match=message):
+        build_container(users_composition(), context=declared)
+
+
+def test_context_cannot_shadow_an_export() -> None:
+    with pytest.raises(AssemblyError, match="also exported by module 'users'"):
+        build_container(users_composition(), context={UserDirectory: Scope.REQUEST})
+
+
+def test_circular_dependency_is_an_assembly_error_with_the_original_cause() -> None:
+    composition = FinComposition((Module("loop", (Cycles(),), exports=(CycleA,)),))
+
+    with pytest.raises(AssemblyError, match="dependency graph is invalid") as raised:
+        build_container(composition)
+
+    assert isinstance(raised.value.__cause__, InvalidGraphError)
+
+
+@pytest.mark.anyio
+async def test_open_container_finalizes_resources_when_the_body_raises() -> None:
+    events: list[str] = []
+
+    class Resources(Provider):
+        @provide(scope=Scope.APP)
+        def pool(self) -> Iterator[int]:
+            try:
+                yield 1
+            finally:
+                events.append("closed")
+
+    composition = FinComposition((Module("resources", (Resources(),), exports=(int,)),))
+
+    async def fail_inside_the_container() -> None:
+        async with open_container(composition) as root:
+            assert await root.get(int) == 1
+            raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await fail_inside_the_container()
+
+    assert events == ["closed"]

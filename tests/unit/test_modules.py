@@ -43,9 +43,12 @@ def test_rejects_invalid_module(name: Any, options: dict[str, Any], message: str
             "exported by modules 'a' and 'b'",
         ),
         ({"overrides": {int: 0}}, AssemblyError, "not an exported contract"),
+        ({"modules": 5}, DefinitionError, "must be iterable"),
+        ({"overrides": [int]}, DefinitionError, "overrides must be a mapping"),
+        ({"overrides": {"int": 1}}, DefinitionError, "type hints"),
     ],
 )
-def test_rejects_invalid_fin_proxy(
+def test_rejects_invalid_composition(
     options: dict[str, Any], error: type[Exception], message: str
 ) -> None:
     with pytest.raises(error, match=message):
@@ -59,3 +62,26 @@ def test_overrides_are_immutable_snapshots() -> None:
     replaced = composition.with_overrides({int: 3})
     assert composition.overrides[int] == 1
     assert replaced.overrides[int] == 3
+
+
+def test_exports_and_overrides_are_read_only() -> None:
+    composition = FinComposition((Module("a", exports=(int,)),), {int: 1})
+    exports: Any = composition.exports
+    overrides: Any = composition.overrides
+
+    with pytest.raises(TypeError):
+        exports[str] = "a"
+    with pytest.raises(TypeError):
+        overrides[int] = 2
+    assert composition.exports == {int: "a"}
+
+
+def test_with_overrides_validates_like_the_constructor() -> None:
+    composition = FinComposition((Module("a", exports=(int,)),))
+    not_a_mapping: Any = [int]
+
+    with pytest.raises(AssemblyError, match="not an exported contract"):
+        composition.with_overrides({str: "x"})
+    with pytest.raises(DefinitionError, match="overrides must be a mapping"):
+        composition.with_overrides(not_a_mapping)
+    assert composition.overrides == {}
