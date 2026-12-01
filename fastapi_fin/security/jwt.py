@@ -11,6 +11,7 @@ from attrs import field, frozen
 
 from .._validation import (
     bool_validator,
+    is_non_empty_text,
     normalize_text,
     normalize_text_tuple,
     optional_text_converter,
@@ -41,11 +42,19 @@ def _load_jwt() -> ModuleType:
         ) from error
 
 
+def _reject_unsecured_algorithm(algorithm: str) -> str:
+    if algorithm.lower() == "none":
+        raise DefinitionError("JWT unsecured algorithm is not supported")
+    return algorithm
+
+
+def _normalize_algorithm(value: object) -> str:
+    return _reject_unsecured_algorithm(normalize_text(value, "JWT algorithm"))
+
+
 def _normalize_algorithms(values: Iterable[str] | str) -> tuple[str, ...]:
     algorithms = normalize_text_tuple(values, "JWT algorithms", allow_empty=False)
-    if any(algorithm.lower() == "none" for algorithm in algorithms):
-        raise DefinitionError("JWT unsecured algorithm is not supported")
-    return algorithms
+    return tuple(_reject_unsecured_algorithm(algorithm) for algorithm in algorithms)
 
 
 def _normalize_audience(value: str | Iterable[str]) -> str | tuple[str, ...]:
@@ -55,11 +64,9 @@ def _normalize_audience(value: str | Iterable[str]) -> str | tuple[str, ...]:
 
 
 def _normalize_key_set(value: Mapping[str, object]) -> Mapping[str, object]:
-    if (
-        not isinstance(value, Mapping)
-        or not value
-        or not all(isinstance(key_id, str) and key_id.strip() for key_id in value)
-    ):
+    if not isinstance(value, Mapping) or not value:
+        raise DefinitionError("JWT key set must contain non-empty key IDs")
+    if not all(is_non_empty_text(key_id) for key_id in value):
         raise DefinitionError("JWT key set must contain non-empty key IDs")
     normalized = {key_id.strip(): key for key_id, key in value.items()}
     if len(normalized) != len(value):
@@ -101,14 +108,10 @@ class JwtKeySet:
 
     keys: Mapping[str, object] = field(factory=dict, converter=_normalize_key_set)
 
-    def __attrs_post_init__(self) -> None:
-        if not self.keys:
-            raise DefinitionError("JWT key set must contain at least one key")
-
     def __call__(self, header: Mapping[str, object]) -> object:
         """Resolve the key identified by the token header's ``kid``."""
         key_id = header.get("kid")
-        if not isinstance(key_id, str) or not key_id.strip():
+        if not is_non_empty_text(key_id):
             raise InvalidTokenError("JWT key ID is required")
         try:
             return self.keys[key_id]
@@ -138,15 +141,21 @@ class JwtVerifier:
     roles_claim: str = _claim_name_field("JWT roles_claim", "roles")
 
     def __attrs_post_init__(self) -> None:
-        if (self.key is None) == (self.key_resolver is None):
+        has_key = self.key is not None
+        has_resolver = self.key_resolver is not None
+        if has_key == has_resolver:
             raise DefinitionError("JWT verifier requires exactly one key or key_resolver")
         _require_distinct_claim_names(self.scope_claim, self.roles_claim)
+
+    @property
+    def _effective_required_claims(self) -> tuple[str, ...]:
         if self.require_jti and "jti" not in self.required_claims:
-            object.__setattr__(self, "required_claims", (*self.required_claims, "jti"))
+            return (*self.required_claims, "jti")
+        return self.required_claims
 
     def authenticate(self, token: str) -> AuthenticatedPrincipal:
         """Verify one bearer token and return its validated principal."""
-        if not isinstance(token, str) or not token.strip():
+        if not is_non_empty_text(token):
             raise InvalidTokenError("JWT token is required")
         payload = self._decode(token)
         if self.require_jti and not isinstance(payload.get("jti"), str):
@@ -176,7 +185,7 @@ class JwtVerifier:
                 audience=self.audience,
                 issuer=self.issuer,
                 leeway=self.leeway,
-                options={"require": list(self.required_claims), "verify_iat": True},
+                options={"require": list(self._effective_required_claims), "verify_iat": True},
             )
         except InvalidTokenError:
             raise
@@ -198,7 +207,7 @@ class JwtIssuer:
     """Issue short-lived JWT access tokens with reserved claims protected."""
 
     key: object
-    algorithm: str = field(converter=text_converter("JWT algorithm"))
+    algorithm: str = field(converter=_normalize_algorithm)
     issuer: str = field(converter=text_converter("JWT issuer"))
     audience: str | tuple[str, ...] = field(converter=_normalize_audience)
     lifetime: timedelta = field(default=_DEFAULT_LIFETIME, validator=_validate_lifetime)
@@ -208,8 +217,6 @@ class JwtIssuer:
     roles_claim: str = _claim_name_field("JWT roles_claim", "roles")
 
     def __attrs_post_init__(self) -> None:
-        if self.algorithm.lower() == "none":
-            raise DefinitionError("JWT unsecured algorithm is not supported")
         _require_distinct_claim_names(self.scope_claim, self.roles_claim)
 
     def issue(  # noqa: PLR0913 - the public signing options are keyword-only on purpose.
@@ -273,7 +280,7 @@ def _merge_additional_claims(
 ) -> None:
     if not isinstance(additional, Mapping):
         raise DefinitionError("additional_claims must be a mapping")
-    if not all(isinstance(name, str) and name.strip() for name in additional):
+    if not all(is_non_empty_text(name) for name in additional):
         raise DefinitionError("additional_claims keys must be non-empty strings")
     if not (claims.keys() | reserved).isdisjoint(additional):
         raise DefinitionError("additional_claims cannot override reserved JWT claims")

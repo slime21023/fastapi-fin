@@ -19,6 +19,7 @@ nav = [
     { "Running with Uvicorn" = "guide/deployment.md" },
     { "Security and JWT" = "guide/security.md" },
     { "Testing and overrides" = "guide/testing.md" },
+    { "Design decisions" = "guide/design-decisions.md" },
   ] },
   { "API reference" = [
     { "Overview" = "reference/index.md" },

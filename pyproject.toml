@@ -41,6 +41,7 @@ dev = [
     "bandit>=1.7",
     "httpx>=0.28.1",
     "httpx2>=2",
+    "mypy>=1.15",
     "PyJWT[crypto]>=2.10,<3",
     "pre-commit>=4.0",
     "pytest>=8.0",
@@ -110,6 +111,10 @@ include = ["fastapi_fin", "tests", "examples"]
 
 [tool.ty.rules]
 all = "error"
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
 
 [tool.pytest.ini_options]
 minversion = "8.0"

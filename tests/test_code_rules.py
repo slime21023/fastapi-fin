@@ -61,3 +61,37 @@ def test_library_and_examples_have_no_nested_loops() -> None:
     offenders = list(chain.from_iterable(map(_offenders_in, SOURCE_FILES)))
 
     assert offenders == []
+
+
+_FORBIDDEN_CORE_IMPORTS = frozenset({"fastapi", "starlette"})
+
+
+def _web_framework_imports_in(path: Path) -> list[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    offenders: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            offenders.extend(
+                f"{path.relative_to(ROOT)}:{node.lineno}:{alias.name}"
+                for alias in node.names
+                if alias.name.split(".", 1)[0] in _FORBIDDEN_CORE_IMPORTS
+            )
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.module is not None
+            and node.module.split(".", 1)[0] in _FORBIDDEN_CORE_IMPORTS
+        ):
+            offenders.append(f"{path.relative_to(ROOT)}:{node.lineno}:{node.module}")
+    return offenders
+
+
+def test_core_modules_do_not_import_web_frameworks() -> None:
+    package_root = ROOT / "fastapi_fin"
+    core_files = [
+        path
+        for path in package_root.rglob("*.py")
+        if "adapters" not in path.relative_to(package_root).parts
+    ]
+    offenders = list(chain.from_iterable(map(_web_framework_imports_in, core_files)))
+
+    assert offenders == []

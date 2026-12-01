@@ -58,7 +58,7 @@ def test_fastapi_security_authenticates_bearer_and_documents_scopes() -> None:
     def read_me(
         principal: Annotated[
             AuthenticatedPrincipal,
-            security.principal_marker(scopes=("users:read",)),
+            security.principal("users:read"),
         ],
     ) -> dict[str, str]:
         return {"subject": principal.subject}
@@ -86,7 +86,7 @@ def test_fastapi_security_rejects_insufficient_scope_with_403() -> None:
     def list_users(
         _principal: Annotated[
             AuthenticatedPrincipal,
-            security.principal_marker(scopes=("users:read",)),
+            security.principal("users:read"),
         ],
     ) -> dict[str, str]:
         return {"status": "ok"}
@@ -129,6 +129,14 @@ def test_fastapi_security_scope_descriptions_are_read_only() -> None:
         security.scopes["users:write"] = "Write users"  # ty: ignore[invalid-assignment]
 
 
+def test_fastapi_security_attributes_are_read_only() -> None:
+    security = FastAPISecurity(scopes={"users:read": "Read users"})
+
+    for name in ("scopes", "scheme", "current_principal", "extra"):
+        with pytest.raises(AttributeError):
+            setattr(security, name, object())
+
+
 @pytest.mark.anyio
 async def test_fastapi_security_requires_exported_token_authenticator_at_startup() -> None:
     integration = FastAPIIntegration(FinComposition())
@@ -137,7 +145,7 @@ async def test_fastapi_security_requires_exported_token_authenticator_at_startup
 
     @app.get("/me")
     def read_me(
-        principal: Annotated[AuthenticatedPrincipal, security.principal_marker()],
+        principal: Annotated[AuthenticatedPrincipal, security.principal()],
     ) -> dict[str, str]:
         return {"subject": principal.subject}
 
@@ -175,7 +183,7 @@ def app_with_authenticator(authenticator: object) -> FastAPI:
 
     @app.get("/me")
     def read_me(
-        principal: Annotated[AuthenticatedPrincipal, security.principal_marker()],
+        principal: Annotated[AuthenticatedPrincipal, security.principal()],
     ) -> dict[str, str]:
         return {"subject": principal.subject}
 
@@ -239,9 +247,9 @@ def test_security_validates_requested_scopes_and_policies() -> None:
     not_a_policy: Any = "x"
 
     with pytest.raises(AdapterError, match="must contain non-empty strings"):
-        security.principal_marker(scopes=("",))
+        security.principal("")
     with pytest.raises(AdapterError, match=r"not declared: \['b'\]"):
-        security.principal_marker(scopes=("b",))
+        security.principal("b")
     with pytest.raises(AdapterError, match="must be a PrincipalPolicy"):
         security.require(not_a_policy)
-    FastAPISecurity().principal_marker(scopes=("anything",))
+    FastAPISecurity().principal("anything")

@@ -42,7 +42,7 @@ def main() -> None:
     async def read_me(
         principal: Annotated[
             AuthenticatedPrincipal,
-            security.principal_marker(scopes=("users:read",)),
+            security.principal("users:read"),
         ],
     ) -> dict[str, str]:
         return {"subject": principal.subject}

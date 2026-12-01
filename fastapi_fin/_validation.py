@@ -1,6 +1,7 @@
 """Internal validation helpers shared by immutable definition models."""
 
 from collections.abc import Callable, Iterable
+from typing import TypeGuard
 
 from .errors import DefinitionError, FastAPIFinError
 
@@ -38,11 +39,16 @@ def normalize_contract(value: Contract) -> Contract:
     return value
 
 
+def is_non_empty_text(value: object) -> TypeGuard[str]:
+    """Return whether ``value`` is a string containing non-whitespace characters."""
+    return isinstance(value, str) and bool(value.strip())
+
+
 def normalize_text(
     value: object, label: str, *, error: type[FastAPIFinError] = DefinitionError
 ) -> str:
     """Return stripped non-empty text or raise ``error`` naming ``label``."""
-    if not isinstance(value, str) or not value.strip():
+    if not is_non_empty_text(value):
         raise error(f"{label} must be non-empty text")
     return value.strip()
 
@@ -110,6 +116,7 @@ def bool_validator(label: str) -> AttrsValidator:
 
 __all__ = [
     "bool_validator",
+    "is_non_empty_text",
     "normalize_contract",
     "normalize_iterable",
     "normalize_text",

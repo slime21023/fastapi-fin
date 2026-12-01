@@ -23,16 +23,24 @@ Collection inputs are normalized to tuples; a declaration cannot be reassigned, 
 ## `FinComposition`
 
 ```python
-FinComposition(modules: tuple[Module, ...] = (), overrides: Mapping[object, object] = {})
+FinComposition(
+    modules: tuple[Module, ...] = (),
+    overrides: Mapping[object, object] = {},
+    override_providers: tuple[Provider, ...] = (),
+)
 ```
 
-`modules` is normalized to a tuple and accepts only `Module` instances. `exports` is a read-only `Mapping[object, str]` that maps each contract to the name of the module that exports it. `overrides` is a read-only shallow snapshot that maps each contract to its replacement instance.
+`modules` is normalized to a tuple and accepts only `Module` instances. `exports` is a read-only `Mapping[object, str]` that maps each contract to the name of the module that exports it. `overrides` is a read-only shallow snapshot that maps each contract to its replacement instance. `override_providers` holds optional Dishka `Provider` overrides for exported contracts.
 
-Duplicate module names, a contract exported by more than one module, or an override of a contract that is not exported raise `AssemblyError` when the `FinComposition` is created. Whether `requires` is satisfied is checked only when the container is built, because context declarations are known only then.
+Duplicate module names, a contract exported by more than one module, an override target that is not exported, or a contract overridden by both `overrides` and `override_providers` raise `AssemblyError` when the `FinComposition` is created. Whether `requires` is satisfied is checked only when the container is built, because context declarations are known only then.
 
 ### `with_overrides(overrides)`
 
 Takes a `Mapping[object, object]` and returns a new `FinComposition`; the original is unchanged, and for the same key the new value wins. Replacement instances are available in the APP scope and take effect for the default component, the exporting module itself, and modules that import the contract through `requires`. The container uses the instance supplied by the caller and is not responsible for its cleanup; it does not call the original contract's factory to produce a fake.
+
+### `with_override_providers(*providers)`
+
+Takes one or more Dishka `Provider` instances and returns a new `FinComposition` with those providers appended. Every provided contract must be an exported contract and cannot also appear in `overrides`. Override providers run in the default component (so they can depend on other exported contracts and declared context), support `Scope.REQUEST` and generator cleanup, and take effect for both external callers and the owning module.
 
 ## `build_container()` and `open_container()`
 

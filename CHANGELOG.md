@@ -2,6 +2,20 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Added
+
+- `AssemblyError.errors` and `AssemblyError.from_errors()` collect and report all module, export, override, `requires`, context, and route injection validation failures in a single error.
+- `build_container()` adds a `Module.requires` hint to `AssemblyError` when a module provider depends on a contract exported by another module or supplied as context without declaring it in `requires`.
+- `FinComposition.with_override_providers(*providers)` supports overriding exported contracts with native Dishka `Provider` instances (including `Scope.REQUEST`, generator cleanup, and dependencies on other exported contracts).
+- `compose_lifespan(*lifespans)` composes multiple FastAPI lifespans in FIFO startup / LIFO shutdown order while merging yielded state and rejecting duplicate keys.
+- WebSocket routes now support `Inject[T]` using `Scope.REQUEST` per connection, with `HTTPConnection`, `Request`, and `WebSocket` declared as FastAPI contexts.
+
+### Changed
+
+- **Breaking (pre-1.0)**: renamed `FastAPISecurity.principal_marker(scopes=(...))` to `FastAPISecurity.principal(*scopes)`.
+
 ## [0.9.2] - 2026-11-25
 
 First public release. Version 0.9.1 was tagged in git but never published, so it has no entry.

@@ -10,7 +10,7 @@ from .errors import InvalidTokenError
 
 
 def _text_items(value: object, label: str, *, split: bool) -> tuple[object, ...]:
-    """Read a string (optionally whitespace-separated) or an iterable into a tuple."""
+    """Coerce a string (optionally whitespace-split) or iterable into raw items."""
     if isinstance(value, str):
         return tuple(value.split()) if split else (value,)
     if not isinstance(value, Iterable):
@@ -52,6 +52,7 @@ def _freeze(value: object) -> object:
 
 
 def _freeze_mapping[KeyT](value: Mapping[KeyT, object]) -> Mapping[str, object]:
+    """Normalize mapping keys to ``str`` and recursively freeze nested values."""
     return MappingProxyType({str(key): _freeze(item) for key, item in value.items()})
 
 

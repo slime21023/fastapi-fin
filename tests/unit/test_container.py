@@ -212,3 +212,122 @@ async def test_open_container_finalizes_resources_when_the_body_raises() -> None
         await fail_inside_the_container()
 
     assert events == ["closed"]
+
+
+def test_build_container_collects_all_missing_requires_and_context_conflicts() -> None:
+    composition = FinComposition(
+        (
+            Module("users", exports=(UserDirectory,)),
+            Module("orders", requires=(str, bytes)),
+        )
+    )
+
+    with pytest.raises(AssemblyError, match="found 3 assembly errors") as raised:
+        build_container(composition, context={UserDirectory: Scope.REQUEST})
+
+    assert len(raised.value.errors) == 3
+    assert any("context type" in item for item in raised.value.errors)
+    assert any("requires <class 'str'>" in item for item in raised.value.errors)
+    assert any("requires <class 'bytes'>" in item for item in raised.value.errors)
+
+
+def test_build_container_hints_when_provider_forgets_module_requires() -> None:
+    class Orders(Provider):
+        @provide(scope=Scope.REQUEST)
+        def summary(self, directory: UserDirectory) -> str:
+            return directory.name()
+
+    composition = FinComposition(
+        (
+            Module("users", (Users(),), exports=(UserDirectory,)),
+            Module("orders", (Orders(),), exports=(str,)),
+        )
+    )
+
+    with pytest.raises(AssemblyError) as raised:
+        build_container(composition)
+
+    message = str(raised.value)
+    assert "exported by module 'users'" in message
+    assert "add it to module 'orders'.requires" in message
+    assert isinstance(raised.value.__cause__, InvalidGraphError)
+
+
+def test_build_container_hints_when_provider_forgets_context_requires() -> None:
+    class Reader(Provider):
+        @provide(scope=Scope.REQUEST)
+        def read(self, token: bytes) -> str:
+            return token.decode()
+
+    composition = FinComposition((Module("reader", (Reader(),), exports=(str,)),))
+
+    with pytest.raises(AssemblyError) as raised:
+        build_container(composition, context={bytes: Scope.REQUEST})
+
+    message = str(raised.value)
+    assert "provided as context" in message
+    assert "add it to module 'reader'.requires" in message
+    assert isinstance(raised.value.__cause__, InvalidGraphError)
+
+
+@pytest.mark.anyio
+async def test_override_providers_support_request_scope_cleanup_and_dependencies() -> None:
+    events: list[str] = []
+    counter = 0
+
+    class LabelProvider(Provider):
+        @provide(scope=Scope.APP)
+        def label(self) -> str:
+            return "prefix"
+
+    class RequestDirectoryProvider(Provider):
+        @provide(scope=Scope.REQUEST)
+        def directory(self, label: str) -> Iterator[UserDirectory]:
+            nonlocal counter
+            counter += 1
+            current = counter
+
+            class RequestDirectory:
+                def name(self) -> str:
+                    return f"{label}-{current}"
+
+            try:
+                yield RequestDirectory()
+            finally:
+                events.append(f"closed-{current}")
+
+    class RequestUsers(Provider):
+        table = provide(UserTable, scope=Scope.REQUEST, provides=UserDirectory)
+        service = provide(UserService, scope=Scope.REQUEST)
+
+    class RequestOrders(Provider):
+        service = provide(OrderService, scope=Scope.REQUEST)
+
+    composition = FinComposition(
+        (
+            Module("labels", (LabelProvider(),), exports=(str,)),
+            Module("users", (RequestUsers(),), exports=(UserDirectory, UserService)),
+            Module(
+                "orders",
+                (RequestOrders(),),
+                exports=(OrderService,),
+                requires=(UserDirectory,),
+            ),
+        )
+    ).with_override_providers(RequestDirectoryProvider())
+
+    async with open_container(composition) as root:
+        async with root() as first:
+            first_dir = await first.get(UserDirectory)
+            first_owner = await first.get(UserService)
+            first_order = await first.get(OrderService)
+            assert first_dir.name() == "prefix-1"
+            assert first_owner.directory is first_dir
+            assert first_order.directory is first_dir
+
+        async with root() as second:
+            second_dir = await second.get(UserDirectory)
+            assert second_dir.name() == "prefix-2"
+            assert second_dir is not first_dir
+
+    assert events == ["closed-1", "closed-2"]

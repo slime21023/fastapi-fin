@@ -46,8 +46,8 @@ On construction, identity text is trimmed and validated, scopes, roles and audie
 mappings/lists/tuples in claims are frozen recursively. A principal cannot be modified after it is created.
 
 ```python
-principal.has_scope(scope: str) -> bool
-principal.has_role(role: str) -> bool
+def has_scope(self, scope: str) -> bool: ...
+def has_role(self, role: str) -> bool: ...
 ```
 
 `has_scope()` and `has_role()` are exact membership checks; they do not apply wildcards, hierarchy
@@ -197,8 +197,8 @@ class PrincipalPolicy:
 ```
 
 ```python
-policy.allows(principal: AuthenticatedPrincipal) -> bool
-policy.enforce(principal: AuthenticatedPrincipal) -> None
+def allows(self, principal: AuthenticatedPrincipal) -> bool: ...
+def enforce(self, principal: AuthenticatedPrincipal) -> None: ...
 ```
 
 - `name` must be non-empty after leading and trailing whitespace is stripped; otherwise `DefinitionError` is raised.
@@ -237,14 +237,10 @@ The constructor does not accept an authenticator. The application must provide `
 
 `scheme` is the optional FastAPI bearer scheme; `scopes` is a read-only mapping of scope descriptions copied at construction; `current_principal` is the dependency callable that resolves the bearer credential, injects the authenticator and checks FastAPI `SecurityScopes`. Regular routes use the two marker methods below.
 
-### `principal_marker()`
+### `principal()`
 
 ```python
-def principal_marker(
-    self,
-    *,
-    scopes: tuple[str, ...] = (),
-) -> SecurityMarker: ...
+def principal(self, *scopes: str) -> SecurityMarker: ...
 ```
 
 Returns a FastAPI `Security` marker that can be placed in `Annotated` metadata:
@@ -254,7 +250,7 @@ Returns a FastAPI `Security` marker that can be placed in `Annotated` metadata:
 def list_tasks(
     principal: Annotated[
         AuthenticatedPrincipal,
-        security.principal_marker(scopes=("tasks:read",)),
+        security.principal("tasks:read"),
     ],
 ) -> list[TaskView]:
     return service.list_for(principal.subject)

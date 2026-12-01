@@ -51,6 +51,9 @@ jobs:
       - name: Type check
         run: uv run --no-sync ty check
 
+      - name: Public API type check (mypy)
+        run: uv run --no-sync mypy tests/typing
+
       - name: Static security scan
         run: uv run --no-sync bandit -q -r fastapi_fin
 
@@ -74,6 +77,8 @@ jobs:
           uv run --no-sync python examples/04_without_fastapi.py
           uv run --no-sync python examples/05_validation_failures.py
           uv run --no-sync python examples/06_security_jwt.py
+          uv run --no-sync python examples/07_resource_authorization.py
+          uv run --no-sync python examples/08_revocation_and_rate_limits.py
           uv run --no-sync python -m examples.complete_app
 
       - name: Build documentation

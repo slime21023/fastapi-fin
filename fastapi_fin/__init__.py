@@ -1,7 +1,7 @@
 """FastAPI-Fin: contract-first dishka dependency injection for FastAPI."""
 
 from importlib import import_module
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from .container import build_container, open_container
 from .errors import AdapterError, AssemblyError, DefinitionError, FastAPIFinError
@@ -26,14 +26,30 @@ from .security import (
 )
 
 if TYPE_CHECKING:
-    from .adapters import CONTAINER_STATE_KEY, FastAPIIntegration, FastAPISecurity, Inject
+    from .adapters import (
+        CONTAINER_STATE_KEY,
+        FastAPIIntegration,
+        FastAPISecurity,
+        Inject,
+        compose_lifespan,
+    )
 
 __version__ = "0.9.2"
+
+_ADAPTER_EXPORTS: Final = frozenset(
+    {
+        "CONTAINER_STATE_KEY",
+        "FastAPIIntegration",
+        "FastAPISecurity",
+        "Inject",
+        "compose_lifespan",
+    }
+)
 
 
 def __getattr__(name: str) -> object:
     """Load FastAPI-dependent exports only when requested."""
-    if name in {"CONTAINER_STATE_KEY", "FastAPIIntegration", "FastAPISecurity", "Inject"}:
+    if name in _ADAPTER_EXPORTS:
         module = import_module(".adapters", __name__)
         value = getattr(module, name)
         globals()[name] = value
@@ -68,6 +84,7 @@ __all__ = [
     "TokenAuthenticator",
     "__version__",
     "build_container",
+    "compose_lifespan",
     "open_container",
     "require_roles",
     "require_scopes",

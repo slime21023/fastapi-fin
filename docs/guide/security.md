@@ -98,7 +98,7 @@ security = FastAPISecurity(
 async def list_tasks(
     principal: Annotated[
         AuthenticatedPrincipal,
-        security.principal_marker(scopes=("tasks:read",)),
+        security.principal("tasks:read"),
     ],
 ) -> dict[str, str]:
     return {"subject": principal.subject}
@@ -111,7 +111,7 @@ async def admin_area(
     return {"subject": principal.subject}
 ```
 
-`principal_marker()` uses the FastAPI `Security` dependency. With `token_url`, it uses the OAuth2 password bearer scheme and shows the declared scopes in OpenAPI. `token_url` points to a token endpoint implemented by the application or an identity service; the adapter does not create that route. Without `token_url`, it uses the HTTP bearer scheme.
+`principal()` uses the FastAPI `Security` dependency. With `token_url`, it uses the OAuth2 password bearer scheme and shows the declared scopes in OpenAPI. `token_url` points to a token endpoint implemented by the application or an identity service; the adapter does not create that route. Without `token_url`, it uses the HTTP bearer scheme.
 
 `security.require(policy)` first authenticates the bearer token, then checks the `PrincipalPolicy`. In the example, `/admin` requires the authenticated principal to have the `admin` role, and `/tasks` requires the `tasks:read` scope. For resource-level authorization, such as allowing users to read only the tasks they created, implement the check in application queries or services based on the principal.
 

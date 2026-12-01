@@ -6,13 +6,19 @@ from uuid import uuid4
 
 from dishka import AsyncContainer, Provider, Scope, provide
 from fastapi import APIRouter, Depends, FastAPI, Request, Security, WebSocket
+from fastapi.requests import HTTPConnection
 from fastapi.responses import JSONResponse
 from fastapi.security import SecurityScopes
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 import pytest
 
-from fastapi_fin.adapters import CONTAINER_STATE_KEY, FastAPIIntegration, Inject
+from fastapi_fin.adapters import (
+    CONTAINER_STATE_KEY,
+    FastAPIIntegration,
+    Inject,
+    compose_lifespan,
+)
 from fastapi_fin.errors import AdapterError, AssemblyError
 from fastapi_fin.modules import FinComposition, Module
 
@@ -157,24 +163,80 @@ async def test_startup_rejects_http_injection_of_unexported_contract(location: s
             pass
 
 
-@pytest.mark.anyio
-async def test_startup_rejects_websocket_injection_even_for_exported_contract() -> None:
-    class Service:
-        pass
+def test_websocket_injection_supports_request_scope_context_and_cleanup() -> None:
+    events: list[str] = []
 
-    class Services(Provider):
-        service = provide(Service, scope=Scope.APP)
+    @dataclass
+    class SocketSession:
+        session_id: str
+        path: str
+        client_header: str
+
+    class SocketProvider(Provider):
+        @provide(scope=Scope.REQUEST)
+        async def session(
+            self, websocket: WebSocket, connection: HTTPConnection
+        ) -> AsyncIterator[SocketSession]:
+            session = SocketSession(
+                session_id=uuid4().hex,
+                path=websocket.url.path,
+                client_header=connection.headers.get("x-client", "none"),
+            )
+            events.append("open")
+            try:
+                yield session
+            finally:
+                events.append("close")
 
     integration = FastAPIIntegration(
-        FinComposition((Module("services", providers=(Services(),), exports=(Service,)),))
+        FinComposition(
+            (
+                Module(
+                    "sockets",
+                    providers=(SocketProvider(),),
+                    exports=(SocketSession,),
+                    requires=(WebSocket, HTTPConnection),
+                ),
+            )
+        )
     )
     app = FastAPI(lifespan=integration.lifespan)
 
     @app.websocket("/socket")
-    async def socket(websocket: WebSocket, _service: Inject[Service]) -> None:
+    async def socket(
+        websocket: WebSocket,
+        first: Inject[SocketSession],
+        second: Inject[SocketSession],
+    ) -> None:
+        await websocket.accept()
+        await websocket.send_json(
+            {
+                "same": first is second,
+                "path": first.path,
+                "client": first.client_header,
+            }
+        )
         await websocket.close()
 
-    with pytest.raises(AdapterError, match="Inject is not supported on WebSocket route '/socket'"):
+    with TestClient(app) as client:
+        with client.websocket_connect("/socket", headers={"x-client": "demo"}) as ws:
+            assert ws.receive_json() == {"same": True, "path": "/socket", "client": "demo"}
+        assert events == ["open", "close"]
+
+
+@pytest.mark.anyio
+async def test_startup_rejects_unexported_contract_on_websocket_route() -> None:
+    class Missing:
+        pass
+
+    integration = FastAPIIntegration(FinComposition())
+    app = FastAPI(lifespan=integration.lifespan)
+
+    @app.websocket("/socket")
+    async def socket(websocket: WebSocket, _missing: Inject[Missing]) -> None:
+        await websocket.close()
+
+    with pytest.raises(AssemblyError, match=r"route '/socket' injects .*Missing.*not an exported"):
         async with integration.lifespan(app):
             pass
 
@@ -437,3 +499,157 @@ def test_startup_scan_reports_an_unexported_dependency_reached_through_a_shared_
         start_and_stop(app)
 
     assert str(raised.value).count("not an exported contract") == 1
+
+
+def test_startup_scan_follows_nested_prefixed_routers() -> None:
+    app = scan_app()
+    outer = APIRouter(prefix="/v1")
+    inner = APIRouter(prefix="/items")
+
+    @inner.get("/secret")
+    def secret(_dep: Inject[Hidden]) -> dict[str, str]:
+        return {"status": "ok"}
+
+    outer.include_router(inner)
+    app.include_router(outer)
+
+    with pytest.raises(AssemblyError, match=r"route '/v1/items/secret'.*not an exported contract"):
+        start_and_stop(app)
+
+
+def test_startup_scan_ignores_mounted_sub_applications() -> None:
+    app = scan_app()
+    app.mount("/sub", FastAPI())
+
+    @app.get("/ok")
+    def ok(dep: Inject[Visible]) -> dict[str, int]:
+        return {"value": dep.value()}
+
+    with TestClient(app) as client:
+        response = client.get("/ok")
+
+    assert response.status_code == 200
+    assert response.json() == {"value": 1}
+
+
+@pytest.mark.anyio
+async def test_startup_rejects_module_exporting_request_context_contract() -> None:
+    class FakeRequests(Provider):
+        @provide(scope=Scope.REQUEST)
+        def fake_request(self) -> Request:
+            raise AssertionError("should not be resolved")
+
+    integration = FastAPIIntegration(
+        FinComposition((Module("requests", providers=(FakeRequests(),), exports=(Request,)),))
+    )
+    app = FastAPI(lifespan=integration.lifespan)
+
+    with pytest.raises(AssemblyError, match=r"context type .*Request.*exported by module"):
+        async with integration.lifespan(app):
+            pass
+
+
+def test_startup_scan_collects_multiple_unexported_route_injections() -> None:
+    app = scan_app()
+
+    @app.get("/first")
+    def first(_dep: Inject[Hidden]) -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/second")
+    def second(_dep: Inject[str]) -> dict[str, str]:
+        return {"status": "ok"}
+
+    with pytest.raises(AssemblyError, match="found 2 assembly errors") as raised:
+        start_and_stop(app)
+
+    assert len(raised.value.errors) == 2
+    assert any("route '/first'" in item for item in raised.value.errors)
+    assert any("route '/second'" in item for item in raised.value.errors)
+
+
+def test_compose_lifespan_runs_fifo_startup_lifo_shutdown_and_merges_state() -> None:
+    events: list[str] = []
+
+    class Resources(Provider):
+        @provide(scope=Scope.APP)
+        async def value(self) -> AsyncIterator[int]:
+            events.append("resource:open")
+            try:
+                yield 42
+            finally:
+                events.append("resource:close")
+
+    @asynccontextmanager
+    async def outer_lifespan(_app: FastAPI) -> AsyncIterator[dict[str, object]]:
+        events.append("outer:start")
+        try:
+            yield {"outer": True}
+        finally:
+            events.append("outer:stop")
+
+    @asynccontextmanager
+    async def inner_lifespan(_app: FastAPI) -> AsyncIterator[dict[str, object]]:
+        events.append("inner:start")
+        try:
+            yield {"custom": "ready"}
+        finally:
+            events.append("inner:stop")
+
+    integration = FastAPIIntegration(
+        FinComposition((Module("res", providers=(Resources(),), exports=(int,)),))
+    )
+    app = FastAPI(lifespan=compose_lifespan(outer_lifespan, integration.lifespan, inner_lifespan))
+
+    @app.get("/check")
+    def check(request: Request, value: Inject[int]) -> dict[str, object]:
+        return {"value": value, "outer": request.state.outer, "custom": request.state.custom}
+
+    with TestClient(app) as client:
+        response = client.get("/check")
+        assert response.status_code == 200
+        assert response.json() == {"value": 42, "outer": True, "custom": "ready"}
+
+    assert events == [
+        "outer:start",
+        "inner:start",
+        "resource:open",
+        "inner:stop",
+        "resource:close",
+        "outer:stop",
+    ]
+
+
+def test_compose_lifespan_rejects_duplicate_state_keys_and_cleans_up_on_failure() -> None:
+    events: list[str] = []
+
+    @asynccontextmanager
+    async def outer_lifespan(_app: FastAPI) -> AsyncIterator[dict[str, object]]:
+        events.append("outer:start")
+        try:
+            yield {"shared": 1}
+        finally:
+            events.append("outer:stop")
+
+    @asynccontextmanager
+    async def colliding(_app: FastAPI) -> AsyncIterator[dict[str, object]]:
+        yield {"shared": 2}
+
+    @asynccontextmanager
+    async def failing(_app: FastAPI) -> AsyncIterator[None]:
+        raise RuntimeError("boom")
+        yield  # pragma: no cover
+
+    not_callable: Any = "bad"
+    with pytest.raises(AdapterError, match="callable"):
+        compose_lifespan(not_callable)
+
+    app_collide = FastAPI(lifespan=compose_lifespan(outer_lifespan, colliding))
+    with pytest.raises(AdapterError, match="duplicate lifespan state key"):
+        start_and_stop(app_collide)
+
+    app_fail = FastAPI(lifespan=compose_lifespan(outer_lifespan, failing))
+    with pytest.raises(RuntimeError, match="boom"):
+        start_and_stop(app_fail)
+
+    assert events == ["outer:start", "outer:stop", "outer:start", "outer:stop"]

@@ -85,3 +85,55 @@ def test_with_overrides_validates_like_the_constructor() -> None:
     with pytest.raises(DefinitionError, match="overrides must be a mapping"):
         composition.with_overrides(not_a_mapping)
     assert composition.overrides == {}
+
+
+def test_assembly_error_collects_multiple_module_and_export_conflicts() -> None:
+    modules = (
+        Module("a", exports=(int, str)),
+        Module("a", exports=(int,)),
+        Module("b", exports=(str,)),
+    )
+
+    with pytest.raises(AssemblyError, match="found 3 assembly errors") as raised:
+        FinComposition(modules)
+
+    assert len(raised.value.errors) == 3
+    assert any("duplicate module name: 'a'" in item for item in raised.value.errors)
+    assert any("exported by modules 'a' and 'a'" in item for item in raised.value.errors)
+    assert any("exported by modules 'a' and 'b'" in item for item in raised.value.errors)
+
+
+def test_assembly_error_collects_multiple_unknown_overrides() -> None:
+    composition = FinComposition((Module("a", exports=(int,)),))
+
+    with pytest.raises(AssemblyError, match="found 2 assembly errors") as raised:
+        composition.with_overrides({str: "x", bytes: b"y"})
+
+    assert len(raised.value.errors) == 2
+    assert all("not an exported contract" in item for item in raised.value.errors)
+
+
+def test_with_override_providers_validates_provider_rules_and_exports() -> None:
+    composition = FinComposition((Module("a", exports=(int,)),))
+
+    class UnexportedProvider(Provider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.provide(lambda: "x", provides=str, scope=Scope.APP)
+
+    class ExportedProvider(Provider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.provide(lambda: 2, provides=int, scope=Scope.REQUEST)
+
+    bad_provider: Any = object()
+    with pytest.raises(DefinitionError, match="Provider instances"):
+        composition.with_override_providers(bad_provider)
+    with pytest.raises(DefinitionError, match="must not set a component"):
+        composition.with_override_providers(Provider(component="other"))
+    with pytest.raises(DefinitionError, match="must not use from_context"):
+        composition.with_override_providers(context_provider())
+    with pytest.raises(AssemblyError, match="not an exported contract"):
+        composition.with_override_providers(UnexportedProvider())
+    with pytest.raises(AssemblyError, match="both overrides and override_providers"):
+        composition.with_overrides({int: 1}).with_override_providers(ExportedProvider())

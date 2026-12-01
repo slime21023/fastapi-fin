@@ -3,17 +3,20 @@
 from collections.abc import Awaitable, Callable, Mapping
 from inspect import isawaitable
 from types import MappingProxyType
+from typing import Annotated
 
 from fastapi import Depends, HTTPException, Security
 from fastapi.params import Depends as DependsMarker
 from fastapi.params import Security as SecurityMarker
 from fastapi.security import HTTPBearer, OAuth2PasswordBearer, SecurityScopes
 
+from .._validation import is_non_empty_text
 from ..errors import AdapterError
 from ..security import (
     AuthenticatedPrincipal,
     AuthenticationError,
     AuthorizationError,
+    InsufficientScopeError,
     PrincipalPolicy,
     TokenAuthenticator,
 )
@@ -22,6 +25,8 @@ from .fastapi import Inject
 
 class FastAPISecurity:
     """Authenticate FastAPI dependencies using the exported token authenticator."""
+
+    __slots__ = ("_current_principal", "_scheme", "_scopes")
 
     def __init__(
         self,
@@ -32,30 +37,69 @@ class FastAPISecurity:
         description: str | None = None,
     ) -> None:
         """Configure HTTP bearer or OAuth2 password bearer authentication."""
-        if token_url is not None and not _is_text(token_url):
+        if token_url is not None and not is_non_empty_text(token_url):
             raise AdapterError("security token_url must be non-empty text")
-        self.scopes = _validated_scope_descriptions(scopes)
-        self.scheme = _build_scheme(token_url, self.scopes, scheme_name, description)
-        self.current_principal = self._build_current_principal()
+        self._scopes = _validated_scope_descriptions(scopes)
+        self._scheme = _build_scheme(token_url, self._scopes, scheme_name, description)
+        self._current_principal = self._build_current_principal()
 
-    def principal_marker(self, *, scopes: tuple[str, ...] = ()) -> SecurityMarker:
-        """Return a FastAPI ``Security`` marker for endpoint parameters."""
+    @property
+    def scopes(self) -> Mapping[str, str]:
+        """Declared OAuth2 scope descriptions."""
+        return self._scopes
+
+    @property
+    def scheme(self) -> HTTPBearer | OAuth2PasswordBearer:
+        """Configured FastAPI security scheme."""
+        return self._scheme
+
+    @property
+    def current_principal(self) -> Callable[..., Awaitable[AuthenticatedPrincipal]]:
+        """FastAPI dependency that authenticates the active request's bearer token."""
+        return self._current_principal
+
+    def principal(self, *scopes: str) -> SecurityMarker:
+        """Return a FastAPI ``Security`` marker for endpoint parameters.
+
+        Args:
+            *scopes: Required OAuth2 scope names checked against the principal.
+
+        Returns:
+            A FastAPI ``Security`` marker usable inside ``Annotated[...]``.
+
+        Raises:
+            AdapterError: If any scope is blank or not declared in ``self.scopes``.
+        """
         self._validate_scopes(scopes)
         return Security(self.current_principal, scopes=list(scopes))
 
     def require(self, policy: PrincipalPolicy) -> DependsMarker:
-        """Return an endpoint marker that authenticates and enforces a policy."""
+        """Return a FastAPI dependency marker that authenticates and enforces ``policy``.
+
+        Args:
+            policy: ``PrincipalPolicy`` evaluated after bearer authentication.
+
+        Returns:
+            A FastAPI ``Depends`` marker usable in parameters or route ``dependencies``.
+
+        Raises:
+            AdapterError: If ``policy`` is not a ``PrincipalPolicy`` or references
+                undeclared scopes.
+        """
         if not isinstance(policy, PrincipalPolicy):
             raise AdapterError("security policy must be a PrincipalPolicy")
         self._validate_scopes(policy.scopes)
-        principal_dependency = Security(self.current_principal, scopes=list(policy.scopes))
 
         async def enforce_policy(
-            principal: AuthenticatedPrincipal = principal_dependency,
+            principal: Annotated[
+                AuthenticatedPrincipal,
+                Security(self.current_principal, scopes=list(policy.scopes)),
+            ],
         ) -> AuthenticatedPrincipal:
-            # The Security dependency above has already enforced the policy's scopes.
             try:
                 policy.enforce(principal)
+            except InsufficientScopeError as error:
+                raise _insufficient_scope_error(error.required_scopes) from error
             except AuthorizationError as error:
                 raise _authorization_error() from error
             return principal
@@ -63,12 +107,10 @@ class FastAPISecurity:
         return Depends(enforce_policy)
 
     def _build_current_principal(self) -> Callable[..., Awaitable[AuthenticatedPrincipal]]:
-        credentials_dependency = Depends(self.scheme)
-
         async def resolve(
             security_scopes: SecurityScopes,
             authenticator: Inject[TokenAuthenticator],
-            credentials: object = credentials_dependency,
+            credentials: Annotated[object, Depends(self.scheme)],
         ) -> AuthenticatedPrincipal:
             token = _bearer_token(credentials)
             principal = await _authenticate(authenticator, token)
@@ -80,7 +122,7 @@ class FastAPISecurity:
         return resolve
 
     def _validate_scopes(self, scopes: tuple[str, ...]) -> None:
-        if not all(isinstance(scope, str) and scope.strip() for scope in scopes):
+        if not all(is_non_empty_text(scope) for scope in scopes):
             raise AdapterError("security scopes must contain non-empty strings")
         undeclared = set(scopes).difference(self.scopes)
         if self.scopes and undeclared:
@@ -92,13 +134,11 @@ def _validated_scope_descriptions(scopes: Mapping[str, str] | None) -> Mapping[s
         return MappingProxyType({})
     if not isinstance(scopes, Mapping):
         raise AdapterError("security scopes must be a mapping")
-    if not all(_is_text(name) and _is_text(summary) for name, summary in scopes.items()):
+    if not all(
+        is_non_empty_text(name) and is_non_empty_text(summary) for name, summary in scopes.items()
+    ):
         raise AdapterError("security scopes must map non-empty names to descriptions")
     return MappingProxyType(dict(scopes))
-
-
-def _is_text(value: object) -> bool:
-    return isinstance(value, str) and bool(value.strip())
 
 
 def _build_scheme(
@@ -123,7 +163,7 @@ def _bearer_token(credentials: object) -> str:
     token = (
         credentials if isinstance(credentials, str) else getattr(credentials, "credentials", None)
     )
-    if not isinstance(token, str) or not token.strip():
+    if not is_non_empty_text(token):
         raise _authentication_error()
     return token
 

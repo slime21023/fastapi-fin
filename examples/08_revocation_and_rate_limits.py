@@ -105,13 +105,13 @@ def create_app(composition: FinComposition) -> FastAPI:
 
     @app.get("/me", dependencies=[Depends(enforce_rate_limit)])
     async def read_me(
-        principal: Annotated[AuthenticatedPrincipal, SECURITY.principal_marker()],
+        principal: Annotated[AuthenticatedPrincipal, SECURITY.principal()],
     ) -> dict[str, str]:
         return {"subject": principal.subject}
 
     @app.post("/logout")
     async def logout(
-        principal: Annotated[AuthenticatedPrincipal, SECURITY.principal_marker()],
+        principal: Annotated[AuthenticatedPrincipal, SECURITY.principal()],
         revoked: Inject[RevokedTokens],
     ) -> dict[str, str]:
         if principal.token_id is not None:
